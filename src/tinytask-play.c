@@ -1,4 +1,7 @@
 #define _DEFAULT_SOURCE
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,12 +11,23 @@
 #include <X11/extensions/XTest.h>
 #include <linux/input-event-codes.h>
 
+static volatile sig_atomic_t stop_requested = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    stop_requested = 1;
+}
+
 static void sleep_ms(long long ms) {
     if (ms <= 0) return;
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    struct timespec req, rem;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = (ms % 1000) * 1000000L;
+    /* sleep in short slices so SIGTERM/SIGINT stops playback promptly */
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        if (stop_requested) return;
+        req = rem;
+    }
 }
 
 // Terjemahkan Linux evdev keycode ke X11 keycode (+8 offset XKB)
@@ -35,11 +49,15 @@ static int evdev_to_x11_button(int code) {
 
 int main(int argc, char *argv[]) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <macro_file> [speed_multiplier]\n", argv[0]);
-        return 1;
+        fprintf(stderr, "Usage: %s <macro_file> [speed_multiplier] [max_idle_gap_ms]\n", argv[0]);
+        return 2;
     }
-    double speed = (argc > 2) ? atof(argv[2]) : 1.0;
+    const char *speed_env = getenv("AFK_PLAYBACK_SPEED");
+    const char *gap_env = getenv("AFK_PLAYBACK_MAX_GAP_MS");
+    double speed = (argc > 2) ? atof(argv[2]) : (speed_env ? atof(speed_env) : 1.0);
     if (speed <= 0.0) speed = 1.0;
+    long long max_gap = (argc > 3) ? atoll(argv[3]) : (gap_env ? atoll(gap_env) : 0);
+    if (max_gap < 0) max_gap = 0;
 
     FILE *f = fopen(argv[1], "r");
     if (!f) {
@@ -49,25 +67,37 @@ int main(int argc, char *argv[]) {
 
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) {
-        fprintf(stderr, "Gagal konek ke display: %s\n", getenv("DISPLAY"));
+        fprintf(stderr, "Gagal konek ke display: %s\n", getenv("DISPLAY") ? getenv("DISPLAY") : "(unset)");
         fclose(f);
         return 1;
     }
 
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    int min_keycode = 0, max_keycode = 255;
+    XDisplayKeycodes(dpy, &min_keycode, &max_keycode);
+
     char line[256];
     long long last_ms = 0;
 
-    while (fgets(line, sizeof(line), f)) {
+    while (!stop_requested && fgets(line, sizeof(line), f)) {
         char type[32];
-        if (sscanf(line, "%s", type) != 1) continue;
+        if (sscanf(line, "%31s", type) != 1) continue;
 
         if (strcmp(type, "EV_KEY") == 0) {
             int code, value;
             long long ms;
             if (sscanf(line, "%*s %d %d %lld", &code, &value, &ms) == 3) {
-                long long delta = (long long)((ms - last_ms) / speed);
+                long long gap = ms - last_ms;
+                if (max_gap > 0 && gap > max_gap) gap = max_gap;
+                long long delta = (long long)(gap / speed);
                 if (delta > 0) sleep_ms(delta);
                 last_ms = ms;
+                if (stop_requested) break;
 
                 if (code >= BTN_MISC && code <= BTN_TASK) {
                     // Event Mouse Button
@@ -79,7 +109,7 @@ int main(int argc, char *argv[]) {
                 } else {
                     // Event Keyboard Key
                     int xkey = evdev_to_x11_key(code);
-                    if (xkey > 0 && xkey < 256) {
+                    if (xkey >= min_keycode && xkey <= max_keycode) {
                         XTestFakeKeyEvent(dpy, xkey, (value == 1) ? True : False, CurrentTime);
                         XFlush(dpy);
                     }
@@ -89,9 +119,12 @@ int main(int argc, char *argv[]) {
             int code, value;
             long long ms;
             if (sscanf(line, "%*s %d %d %lld", &code, &value, &ms) == 3) {
-                long long delta = (long long)((ms - last_ms) / speed);
+                long long gap = ms - last_ms;
+                if (max_gap > 0 && gap > max_gap) gap = max_gap;
+                long long delta = (long long)(gap / speed);
                 if (delta > 0) sleep_ms(delta);
                 last_ms = ms;
+                if (stop_requested) break;
 
                 if (code == REL_X) {
                     XTestFakeRelativeMotionEvent(dpy, value, 0, CurrentTime);
@@ -101,8 +134,11 @@ int main(int argc, char *argv[]) {
                     XFlush(dpy);
                 } else if (code == REL_WHEEL) {
                     int btn = (value > 0) ? 4 : 5; // Scroll Wheel Up / Down
-                    XTestFakeButtonEvent(dpy, btn, True, CurrentTime);
-                    XTestFakeButtonEvent(dpy, btn, False, CurrentTime);
+                    int count = value < 0 ? -value : value;
+                    for (int i = 0; i < count; i++) {
+                        XTestFakeButtonEvent(dpy, btn, True, CurrentTime);
+                        XTestFakeButtonEvent(dpy, btn, False, CurrentTime);
+                    }
                     XFlush(dpy);
                 }
             }
@@ -111,5 +147,5 @@ int main(int argc, char *argv[]) {
 
     XCloseDisplay(dpy);
     fclose(f);
-    return 0;
+    return stop_requested ? 130 : 0;
 }

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=AFK Game Studio
 Comment=Integrated Automation and Optimization Sandbox for Linux Gaming
-Exec=/home/shikideh/.local/bin/afk-hub
+Exec=@HOME@/.local/bin/afk-hub
 Icon=applications-games
 Terminal=false
 Type=Application

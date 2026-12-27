@@ -4,9 +4,15 @@ set -e
 echo "=== Installing Linux AFK Game Studio ==="
 
 MISSING_DEPS=()
-for cmd in gamescope python3 gcc; do
+for cmd in gamescope python3 gcc xdotool; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         MISSING_DEPS+=("$cmd")
+    fi
+done
+
+for mod in gi evdev; do
+    if ! python3 -c "import $mod" >/dev/null 2>&1; then
+        MISSING_DEPS+=("python:$mod")
     fi
 done
 
@@ -30,15 +36,17 @@ mkdir -p "$BIN_DIR" "$APP_DIR"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "Compiling playback engine (tinytask-play)..."
-gcc -O2 "$SCRIPT_DIR/src/tinytask-play.c" -lX11 -lXtst -o "$BIN_DIR/tinytask-play"
+gcc -O2 -Wall "$SCRIPT_DIR/src/tinytask-play.c" -lX11 -lXtst -o "$BIN_DIR/tinytask-play"
 
-echo "Installing recorder, AHK engine & GUI..."
+echo "Installing recorder, AHK engine, X11 helper, core & GUI..."
 install -m 755 "$SCRIPT_DIR/src/tinytask-rec.py" "$BIN_DIR/tinytask-rec"
-install -m 755 "$SCRIPT_DIR/src/ahk_engine.py" "$BIN_DIR/ahk_engine.py"
+install -m 644 "$SCRIPT_DIR/src/ahk_engine.py" "$BIN_DIR/ahk_engine.py"
+install -m 644 "$SCRIPT_DIR/src/afk_hub_core.py" "$BIN_DIR/afk_hub_core.py"
+install -m 644 "$SCRIPT_DIR/src/afk_hub_x11.py" "$BIN_DIR/afk_hub_x11.py"
 install -m 755 "$SCRIPT_DIR/src/afk-hub.py" "$BIN_DIR/afk-hub"
 
 echo "Configuring desktop integration..."
-sed "s|/home/shikideh|$HOME|g" "$SCRIPT_DIR/assets/afk-hub.desktop" > "$APP_DIR/afk-hub.desktop"
+sed "s|@HOME@|$HOME|g" "$SCRIPT_DIR/assets/afk-hub.desktop" > "$APP_DIR/afk-hub.desktop"
 chmod +x "$APP_DIR/afk-hub.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then

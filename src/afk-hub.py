@@ -4,57 +4,37 @@ Linux AFK Game Studio
 Integrated single-window architecture and clean desktop design.
 Zero visual noise, focused utility.
 """
-
-import sys
 import os
-import re
-import json
-import time
 import signal
-import select
-import threading
 import subprocess
+import sys
+import threading
+import time
 
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gtk, Gdk, GLib
+from gi.repository import Gtk, Gdk, GLib, Pango
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
-from ahk_engine import run_ahk
+import logging
 
-CONFIG_DIR = os.path.expanduser("~/.config/afk-hub")
-MACROS_DIR = os.path.join(CONFIG_DIR, "macros")
-CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
-DISPLAY_IPC_FILE = "/tmp/afk_gamescope_display.txt"
+from afk_hub_core import (
+    CONFIG_DIR, CONFIG_FILE, DISPLAY_IPC_FILE, MACROS_DIR,
+    DEFAULT_CONFIG, RESOLUTIONS, FPS_CHOICES, SPEEDS,
+    CLICK_BUTTONS, CLICK_TYPES, CLICK_LOCATIONS,
+    acquire_single_instance, clear_display_ipc, format_duration, load_config,
+    resolve_target_display, save_config, setup_logging, validate_display,
+)
+from afk_hub_x11 import X11Input
+from ahk_engine import ParseError, run_ahk
+
+log = logging.getLogger("afk-hub")
 
 os.makedirs(MACROS_DIR, exist_ok=True)
-
-DEFAULT_CONFIG = {
-    "games": [
-        {"name": "Roblox (Sober)", "cmd": "flatpak run org.vinegarhq.Sober", "grab": True},
-        {"name": "Minecraft Bedrock", "cmd": "flatpak run io.mrarm.mcpelauncher", "grab": True},
-        {"name": "Dawn Launcher", "cmd": "flatpak run gg.dawn.Launcher", "grab": False}
-    ],
-    "selected_game": 0,
-    "resolution": "960x540",
-    "fps": 15,
-    "active_macro": "default.rec",
-    "clicker": {
-        "interval_ms": 100,
-        "button": "Left",
-        "click_type": "Single",
-        "location": "Current",
-        "x": 0,
-        "y": 0
-    }
-}
-
-RESOLUTIONS = ["800x450", "960x540", "1280x720", "1600x900", "1920x1080"]
-FPS_CHOICES = ["10", "15", "20", "30", "60"]
 
 CSS_DATA = b"""
 /* Strict clean desktop palette - no decorative noise */
@@ -119,6 +99,7 @@ button {
     border-radius: 4px;
     padding: 6px 12px;
     font-weight: 600;
+    transition: background 120ms ease, border-color 120ms ease;
 }
 button:hover {
     background: #2c313f;
@@ -199,16 +180,35 @@ stackswitcher button:checked {
     font-size: 11px;
     color: #7d8597;
 }
+
+.log-view {
+    background: #121418;
+    color: #b8bfcc;
+    font-family: monospace;
+    font-size: 11px;
+}
+.log-view text {
+    background: #121418;
+    color: #b8bfcc;
+}
+
+.hint-label {
+    font-size: 11px;
+    color: #7d8597;
+}
 """
+
 
 class AFKStudioApp(Gtk.Window):
     def __init__(self):
         super().__init__(title="AFK Game Studio")
-        self.set_default_size(680, 580)
+        self.set_default_size(720, 640)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_border_width(0)
 
-        self.load_config()
+        self.config = load_config()
+        self._save_timer_id = None
+        self._loading_ui = False
 
         self.game_proc = None
         self.rec_proc = None
@@ -221,38 +221,101 @@ class AFKStudioApp(Gtk.Window):
         self.is_clicker_running = False
         self.is_script_running = False
 
-        self.target_display = ":3"
+        self._shutdown_event = threading.Event()
+        self.target_display = resolve_target_display()
         self.afk_start_time = None
         self.loop_count = 0
 
-        # Apply clean CSS
         provider = Gtk.CssProvider()
         provider.load_from_data(CSS_DATA)
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(),
             provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
 
         self.build_ui()
+        self.apply_config_to_ui()
+        self.connect("destroy", self.on_destroy)
         self.start_background_watcher()
         self.start_hotkey_listener()
 
-    def load_config(self):
-        self.config = DEFAULT_CONFIG.copy()
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, "r") as f:
-                    self.config.update(json.load(f))
-            except Exception:
-                pass
+    # ----------------- CONFIG -----------------
 
-    def save_config(self):
+    def save_config_now(self):
+        if self._save_timer_id is not None:
+            GLib.source_remove(self._save_timer_id)
+            self._save_timer_id = None
+        save_config(self.config)
+
+    def schedule_save(self, *_args):
+        if self._loading_ui:
+            return
+        if self._save_timer_id is not None:
+            GLib.source_remove(self._save_timer_id)
+        self._save_timer_id = GLib.timeout_add(400, self._flush_save)
+
+    def _flush_save(self):
+        self._save_timer_id = None
+        save_config(self.config)
+        return False
+
+    def sync_config_from_ui(self, *_args):
+        if self._loading_ui or not hasattr(self, "cmb_game"):
+            return
+        idx = self.cmb_game.get_active()
+        self.config["selected_game"] = min(max(0, idx), len(self.config["games"]))
+        res = self.cmb_res.get_active_text()
+        if res:
+            self.config["resolution"] = res
+        fps_text = self.cmb_fps.get_active_text()
+        if fps_text:
+            self.config["fps"] = int(fps_text.replace(" FPS", ""))
+        self.config["grab"] = self.chk_grab.get_active()
+        if idx < len(self.config["games"]):
+            self.config["games"][idx]["grab"] = self.config["grab"]
+        speed = self.cmb_speed.get_active_text()
+        if speed:
+            self.config["speed"] = speed
+        self.config["continuous_loop"] = self.chk_loop.get_active()
+        self.config["max_idle_gap_ms"] = int(self.spn_gap.get_value())
+        prof = self.cmb_profile.get_active_text()
+        if prof:
+            self.config["active_macro"] = prof
+        self.config["clicker"] = {
+            "interval_ms": int(self.spn_interval.get_value()),
+            "button": self.cmb_click_btn.get_active_text() or "Left",
+            "click_type": self.cmb_click_type.get_active_text() or "Single Click",
+            "location": self.cmb_click_loc.get_active_text() or "Current Cursor Position",
+            "x": int(self.spn_x.get_value()),
+            "y": int(self.spn_y.get_value()),
+        }
+        self.schedule_save()
+
+    def apply_config_to_ui(self):
+        self._loading_ui = True
         try:
-            with open(CONFIG_FILE, "w") as f:
-                json.dump(self.config, f, indent=2)
-        except Exception:
-            pass
+            c = self.config
+            self.cmb_game.set_active(min(c.get("selected_game", 0), len(c["games"])))
+            self.chk_grab.set_active(c.get("grab", True))
+            if c.get("speed") in SPEEDS:
+                self.cmb_speed.set_active(SPEEDS.index(c["speed"]))
+            self.chk_loop.set_active(c.get("continuous_loop", True))
+            self.spn_gap.set_value(c.get("max_idle_gap_ms", 0))
+            clicker = c["clicker"]
+            self.spn_interval.set_value(clicker["interval_ms"])
+            self.cmb_click_btn.set_active(CLICK_BUTTONS.index(clicker["button"]))
+            self.cmb_click_type.set_active(CLICK_TYPES.index(clicker["click_type"]))
+            self.cmb_click_loc.set_active(CLICK_LOCATIONS.index(clicker["location"]))
+            self.spn_x.set_value(clicker["x"])
+            self.spn_y.set_value(clicker["y"])
+            self.coord_box.set_visible(CLICK_LOCATIONS.index(clicker["location"]) == 1)
+            self.ent_custom.set_visible(c.get("selected_game", 0) == len(c["games"]))
+        finally:
+            self._loading_ui = False
+        self.update_display_label()
+
+    # ----------------- UI -----------------
 
     def build_ui(self):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -266,9 +329,10 @@ class AFKStudioApp(Gtk.Window):
         title.get_style_context().add_class("title-text")
         top_bar.pack_start(title, False, False, 0)
 
-        hotkey_hint = Gtk.Label(label="F8: Record | F9: Play | F10: Clicker | Super+G: Grab")
+        hotkey_hint = Gtk.Label(label="F8 Record · F9 Play · F10 Clicker · Super+G Grab")
         hotkey_hint.set_margin_start(16)
-        hotkey_hint.get_style_context().add_class("badge-idle")
+        hotkey_hint.get_style_context().add_class("hint-label")
+        hotkey_hint.set_ellipsize(Pango.EllipsizeMode.END)
         top_bar.pack_start(hotkey_hint, False, False, 0)
 
         self.badge_status = Gtk.Label(label="IDLE")
@@ -299,7 +363,6 @@ class AFKStudioApp(Gtk.Window):
         grid.set_column_spacing(10)
         grid.set_row_spacing(6)
 
-        # Target Game
         lbl_game = Gtk.Label(label="Game:")
         lbl_game.set_halign(Gtk.Align.START)
         grid.attach(lbl_game, 0, 0, 1, 1)
@@ -308,11 +371,10 @@ class AFKStudioApp(Gtk.Window):
         for g in self.config["games"]:
             self.cmb_game.append_text(g["name"])
         self.cmb_game.append_text("Custom Command...")
-        self.cmb_game.set_active(min(self.config.get("selected_game", 0), len(self.config["games"])))
+        self.cmb_game.set_active(0)
         self.cmb_game.connect("changed", self.on_game_changed)
         grid.attach(self.cmb_game, 1, 0, 1, 1)
 
-        # Resolution
         lbl_res = Gtk.Label(label="Resolution:")
         lbl_res.set_halign(Gtk.Align.START)
         grid.attach(lbl_res, 2, 0, 1, 1)
@@ -322,9 +384,9 @@ class AFKStudioApp(Gtk.Window):
             self.cmb_res.append_text(r)
         curr_res = self.config.get("resolution", "960x540")
         self.cmb_res.set_active(RESOLUTIONS.index(curr_res) if curr_res in RESOLUTIONS else 1)
+        self.cmb_res.connect("changed", self.sync_config_from_ui)
         grid.attach(self.cmb_res, 3, 0, 1, 1)
 
-        # FPS
         lbl_fps = Gtk.Label(label="FPS Cap:")
         lbl_fps.set_halign(Gtk.Align.START)
         grid.attach(lbl_fps, 0, 1, 1, 1)
@@ -334,14 +396,13 @@ class AFKStudioApp(Gtk.Window):
             self.cmb_fps.append_text(f + " FPS")
         curr_fps = str(self.config.get("fps", 15))
         self.cmb_fps.set_active(FPS_CHOICES.index(curr_fps) if curr_fps in FPS_CHOICES else 1)
+        self.cmb_fps.connect("changed", self.sync_config_from_ui)
         grid.attach(self.cmb_fps, 1, 1, 1, 1)
 
-        # Camera Grab
         self.chk_grab = Gtk.CheckButton(label="3D Relative Camera Look")
-        self.chk_grab.set_active(True)
+        self.chk_grab.connect("toggled", self.sync_config_from_ui)
         grid.attach(self.chk_grab, 2, 1, 2, 1)
 
-        # Custom Entry (Hidden by default)
         self.ent_custom = Gtk.Entry()
         self.ent_custom.set_placeholder_text("Executable or command (e.g. wine /path/to/game.exe)")
         self.ent_custom.set_no_show_all(True)
@@ -349,7 +410,6 @@ class AFKStudioApp(Gtk.Window):
 
         launcher_card.pack_start(grid, False, False, 0)
 
-        # Launch Button
         self.btn_launch = Gtk.Button(label="Launch Sandbox Instance")
         self.btn_launch.get_style_context().add_class("btn-accent")
         self.btn_launch.connect("clicked", self.toggle_game_instance)
@@ -370,20 +430,37 @@ class AFKStudioApp(Gtk.Window):
         switcher.set_halign(Gtk.Align.START)
         auto_card.pack_start(switcher, False, False, 0)
 
-        # Tab 1: TinyTask
         tab_tinytask = self.build_tinytask_tab()
         self.stack.add_titled(tab_tinytask, "tinytask", "TinyTask Recorder")
 
-        # Tab 2: AutoClicker
         tab_clicker = self.build_clicker_tab()
         self.stack.add_titled(tab_clicker, "clicker", "AutoClicker")
 
-        # Tab 3: Script / AHK
         tab_script = self.build_script_tab()
         self.stack.add_titled(tab_script, "script", "Script & AHK")
 
         auto_card.pack_start(self.stack, True, True, 0)
         body.pack_start(auto_card, True, True, 0)
+
+        # Activity log
+        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        log_card.get_style_context().add_class("panel-card")
+        log_title = Gtk.Label(label="ACTIVITY LOG")
+        log_title.get_style_context().add_class("panel-title")
+        log_title.set_halign(Gtk.Align.START)
+        log_card.pack_start(log_title, False, False, 0)
+
+        self.txt_log = Gtk.TextView()
+        self.txt_log.set_editable(False)
+        self.txt_log.set_cursor_visible(False)
+        self.txt_log.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.txt_log.get_style_context().add_class("log-view")
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_size_request(-1, 96)
+        log_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        log_scroll.add(self.txt_log)
+        log_card.pack_start(log_scroll, True, True, 0)
+        body.pack_start(log_card, False, False, 0)
 
         # 3. Telemetry Status Bar
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
@@ -400,11 +477,10 @@ class AFKStudioApp(Gtk.Window):
 
         self.lbl_msg = Gtk.Label(label="Ready")
         self.lbl_msg.set_halign(Gtk.Align.END)
+        self.lbl_msg.set_ellipsize(Pango.EllipsizeMode.START)
         footer.pack_end(self.lbl_msg, True, True, 0)
 
         root.pack_end(footer, False, False, 0)
-
-    # ----------------- TABS -----------------
 
     def build_tinytask_tab(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -424,7 +500,6 @@ class AFKStudioApp(Gtk.Window):
         row_prof.pack_start(btn_new, False, False, 0)
         box.pack_start(row_prof, False, False, 0)
 
-        # Actions
         row_act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row_act.set_homogeneous(True)
 
@@ -439,22 +514,36 @@ class AFKStudioApp(Gtk.Window):
 
         box.pack_start(row_act, False, False, 0)
 
-        # Options
         row_opt = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.chk_loop = Gtk.CheckButton(label="Continuous Loop")
         self.chk_loop.set_active(True)
+        self.chk_loop.connect("toggled", self.sync_config_from_ui)
         row_opt.pack_start(self.chk_loop, False, False, 0)
 
         lbl_s = Gtk.Label(label="Speed:")
         row_opt.pack_start(lbl_s, False, False, 0)
 
         self.cmb_speed = Gtk.ComboBoxText()
-        for s in ["0.5x", "1x", "1.5x", "2x", "4x"]:
+        for s in SPEEDS:
             self.cmb_speed.append_text(s)
         self.cmb_speed.set_active(1)
+        self.cmb_speed.connect("changed", self.sync_config_from_ui)
         row_opt.pack_start(self.cmb_speed, False, False, 0)
 
         box.pack_start(row_opt, False, False, 0)
+
+        row_gap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        lbl_gap = Gtk.Label(label="Max idle gap (ms, 0 = none):")
+        row_gap.pack_start(lbl_gap, False, False, 0)
+        self.spn_gap = Gtk.SpinButton.new_with_range(0, 600000, 100)
+        self.spn_gap.set_value(self.config.get("max_idle_gap_ms", 0))
+        self.spn_gap.set_tooltip_text(
+            "Selama perekaman, gap antar-event di atas nilai ini dipotong saat playback"
+        )
+        self.spn_gap.connect("value-changed", self.sync_config_from_ui)
+        row_gap.pack_start(self.spn_gap, False, False, 0)
+        box.pack_start(row_gap, False, False, 0)
+
         return box
 
     def build_clicker_tab(self):
@@ -471,6 +560,7 @@ class AFKStudioApp(Gtk.Window):
 
         self.spn_interval = Gtk.SpinButton.new_with_range(1, 60000, 10)
         self.spn_interval.set_value(self.config["clicker"].get("interval_ms", 100))
+        self.spn_interval.connect("value-changed", self.sync_config_from_ui)
         grid.attach(self.spn_interval, 1, 0, 1, 1)
 
         lbl_b = Gtk.Label(label="Button:")
@@ -478,9 +568,10 @@ class AFKStudioApp(Gtk.Window):
         grid.attach(lbl_b, 2, 0, 1, 1)
 
         self.cmb_click_btn = Gtk.ComboBoxText()
-        for b in ["Left", "Right", "Middle"]:
+        for b in CLICK_BUTTONS:
             self.cmb_click_btn.append_text(b)
         self.cmb_click_btn.set_active(0)
+        self.cmb_click_btn.connect("changed", self.sync_config_from_ui)
         grid.attach(self.cmb_click_btn, 3, 0, 1, 1)
 
         lbl_t = Gtk.Label(label="Click Type:")
@@ -488,9 +579,10 @@ class AFKStudioApp(Gtk.Window):
         grid.attach(lbl_t, 0, 1, 1, 1)
 
         self.cmb_click_type = Gtk.ComboBoxText()
-        for t in ["Single Click", "Double Click"]:
+        for t in CLICK_TYPES:
             self.cmb_click_type.append_text(t)
         self.cmb_click_type.set_active(0)
+        self.cmb_click_type.connect("changed", self.sync_config_from_ui)
         grid.attach(self.cmb_click_type, 1, 1, 1, 1)
 
         lbl_l = Gtk.Label(label="Position:")
@@ -498,8 +590,8 @@ class AFKStudioApp(Gtk.Window):
         grid.attach(lbl_l, 2, 1, 1, 1)
 
         self.cmb_click_loc = Gtk.ComboBoxText()
-        self.cmb_click_loc.append_text("Current Cursor Position")
-        self.cmb_click_loc.append_text("Fixed Coordinates (X, Y)")
+        for loc in CLICK_LOCATIONS:
+            self.cmb_click_loc.append_text(loc)
         self.cmb_click_loc.set_active(0)
         self.cmb_click_loc.connect("changed", self.on_click_loc_changed)
         grid.attach(self.cmb_click_loc, 3, 1, 1, 1)
@@ -507,6 +599,8 @@ class AFKStudioApp(Gtk.Window):
         self.coord_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.spn_x = Gtk.SpinButton.new_with_range(0, 3840, 1)
         self.spn_y = Gtk.SpinButton.new_with_range(0, 2160, 1)
+        self.spn_x.connect("value-changed", self.sync_config_from_ui)
+        self.spn_y.connect("value-changed", self.sync_config_from_ui)
         self.coord_box.pack_start(Gtk.Label(label="X:"), False, False, 0)
         self.coord_box.pack_start(self.spn_x, False, False, 0)
         self.coord_box.pack_start(Gtk.Label(label="Y:"), False, False, 0)
@@ -543,7 +637,7 @@ class AFKStudioApp(Gtk.Window):
         self.txt_script = Gtk.TextView()
         self.txt_script.set_monospace(True)
         scroll = Gtk.ScrolledWindow()
-        scroll.set_size_request(-1, 120)
+        scroll.set_size_request(-1, 130)
         scroll.add(self.txt_script)
         box.pack_start(scroll, True, True, 0)
 
@@ -555,17 +649,38 @@ class AFKStudioApp(Gtk.Window):
         self.load_script_template(self.cmb_template)
         return box
 
+    # ----------------- LOG -----------------
+
+    def log_line(self, msg):
+        """Append a timestamped line to the activity log (must run on GTK thread)."""
+        stamp = time.strftime("%H:%M:%S")
+        buf = self.txt_log.get_buffer()
+        buf.insert(buf.get_end_iter(), f"[{stamp}] {msg}\n")
+        self.lbl_msg.set_text(msg)
+        mark = buf.create_mark(None, buf.get_end_iter(), False)
+        self.txt_log.scroll_mark_onscreen(mark)
+        buf.delete_mark(mark)
+        log.info(msg)
+
+    def log_from_thread(self, msg):
+        GLib.idle_add(self.log_line, msg)
+
     # ----------------- EVENTS -----------------
 
     def on_game_changed(self, widget):
         idx = widget.get_active()
         is_custom = (idx == len(self.config["games"]))
         self.ent_custom.set_visible(is_custom)
-        if not is_custom:
+        if not is_custom and 0 <= idx < len(self.config["games"]):
+            self._loading_ui = True
             self.chk_grab.set_active(self.config["games"][idx].get("grab", True))
+            self._loading_ui = False
+            self.config["grab"] = self.chk_grab.get_active()
+        self.sync_config_from_ui()
 
     def on_click_loc_changed(self, widget):
         self.coord_box.set_visible(widget.get_active() == 1)
+        self.sync_config_from_ui()
 
     def refresh_profiles(self):
         self.cmb_profile.remove_all()
@@ -583,6 +698,7 @@ class AFKStudioApp(Gtk.Window):
         name = widget.get_active_text()
         if name:
             self.config["active_macro"] = name
+        self.sync_config_from_ui()
 
     def create_profile_dialog(self, widget):
         dlg = Gtk.Dialog(title="New Profile", parent=self, flags=Gtk.DialogFlags.MODAL)
@@ -602,11 +718,16 @@ class AFKStudioApp(Gtk.Window):
         if res == Gtk.ResponseType.OK and name:
             if not name.endswith(".rec"):
                 name += ".rec"
-            open(os.path.join(MACROS_DIR, name), "a").close()
+            safe = os.path.basename(name)
+            if safe != name or safe in (".", ".."):
+                self.log_line("Nama profile tidak valid")
+                return
+            open(os.path.join(MACROS_DIR, safe), "a").close()
             self.refresh_profiles()
-            files = [f for f in os.listdir(MACROS_DIR) if f.endswith(".rec")]
-            if name in files:
-                self.cmb_profile.set_active(files.index(name))
+            files = sorted(f for f in os.listdir(MACROS_DIR) if f.endswith(".rec"))
+            if safe in files:
+                self.cmb_profile.set_active(files.index(safe))
+            self.log_line(f"Profile dibuat: {safe}")
 
     def load_script_template(self, widget):
         idx = widget.get_active()
@@ -635,7 +756,7 @@ Loop {
 """
         elif idx == 2:
             code = """; Mining Click Loop
-Loop {
+Loop, 50 {
     Click
     Sleep, 100
 }
@@ -650,15 +771,11 @@ while True:
         buf.set_text(code)
 
     def get_actual_display(self):
-        if os.path.exists(DISPLAY_IPC_FILE):
-            try:
-                with open(DISPLAY_IPC_FILE, "r") as f:
-                    v = f.read().strip()
-                    if v.startswith(":"):
-                        return v
-            except Exception:
-                pass
-        return ":3"
+        """Return a display that is currently alive (gamescope > env DISPLAY)."""
+        return resolve_target_display(self.target_display)
+
+    def update_display_label(self):
+        self.lbl_disp.set_text(f" | Display: {self.target_display}")
 
     # ----------------- EXECUTION -----------------
 
@@ -668,7 +785,7 @@ while True:
             if idx == len(self.config["games"]):
                 cmd = self.ent_custom.get_text().strip()
                 if not cmd:
-                    self.lbl_msg.set_text("Enter a custom command")
+                    self.log_line("Enter a custom command")
                     return
             else:
                 cmd = self.config["games"][idx]["cmd"]
@@ -685,11 +802,15 @@ while True:
             env["__GL_GSYNC_ALLOWED"] = "0"
             env["__GL_VRR_ALLOWED"] = "0"
 
-            wrapped = f'echo "$DISPLAY" > {DISPLAY_IPC_FILE}; exec {cmd}'
-            full_cmd = ["gamescope", "-W", str(w), "-H", str(h), "-r", str(fps)] + extra + ["--", "bash", "-c", wrapped]
+            ipc = DISPLAY_IPC_FILE
+            # DISPLAY inside `bash -c` is set by gamescope for the nested Xwayland.
+            wrapped = f'echo "$DISPLAY" > {ipc!r}; exec {cmd}'
+            full_cmd = ["gamescope", "-W", str(w), "-H", str(h), "-r", str(fps)] + extra + [
+                "--", "bash", "-c", wrapped
+            ]
 
             try:
-                self.game_proc = subprocess.Popen(full_cmd, env=env)
+                self.game_proc = subprocess.Popen(full_cmd, env=env, start_new_session=True)
                 self.btn_launch.set_label("Stop Instance")
                 self.btn_launch.get_style_context().remove_class("btn-accent")
                 self.btn_launch.get_style_context().add_class("btn-stop")
@@ -699,14 +820,34 @@ while True:
 
                 self.afk_start_time = time.time()
                 self.loop_count = 0
-                self.lbl_msg.set_text(f"Sandbox active ({res} @ {fps}fps)")
+                self.lbl_loops.set_text(" | Loops: 0")
+                self.log_line(f"Sandbox launched ({res} @ {fps}fps)")
             except Exception as e:
-                self.lbl_msg.set_text(f"Launch failed: {e}")
+                log.exception("Launch failed")
+                self.log_line(f"Launch failed: {e}")
         else:
-            if self.game_proc:
-                self.game_proc.terminate()
-                self.game_proc = None
-            self.reset_game_ui()
+            self.stop_game_instance()
+
+    def stop_game_instance(self):
+        proc = self.game_proc
+        self.game_proc = None
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+        clear_display_ipc()
+        self.reset_game_ui()
+        self.update_display_label()
 
     def reset_game_ui(self):
         self.btn_launch.set_label("Launch Sandbox Instance")
@@ -715,7 +856,7 @@ while True:
         self.badge_status.set_text("IDLE")
         self.badge_status.get_style_context().remove_class("badge-running")
         self.badge_status.get_style_context().add_class("badge-idle")
-        self.lbl_msg.set_text("Instance stopped")
+        self.log_line("Instance stopped")
 
     def toggle_record(self, widget=None):
         prof = self.config.get("active_macro", "default.rec")
@@ -729,28 +870,56 @@ while True:
             self.badge_status.set_text("RECORDING")
             self.badge_status.get_style_context().remove_class("badge-idle")
             self.badge_status.get_style_context().add_class("badge-recording")
-            self.lbl_msg.set_text("Recording events...")
+            self.log_line(f"Recording to {prof}...")
 
             rec_bin = os.path.join(APP_DIR, "tinytask-rec.py")
             if not os.path.exists(rec_bin):
                 rec_bin = os.path.expanduser("~/.local/bin/tinytask-rec")
-            self.rec_proc = subprocess.Popen([rec_bin, path])
+            try:
+                self.rec_proc = subprocess.Popen(
+                    [sys.executable, rec_bin, path, "--exclude", "F8,F9,F10"]
+                )
+            except Exception as e:
+                log.exception("Record start failed")
+                self.is_recording = False
+                self._reset_record_ui()
+                self.log_line(f"Record failed: {e}")
         else:
             self.is_recording = False
-            self.btn_rec.set_label("Record (F8)")
-            self.btn_rec.get_style_context().remove_class("btn-stop")
-            self.btn_play.set_sensitive(True)
-            self.badge_status.set_text("RUNNING" if self.game_proc else "IDLE")
-            self.badge_status.get_style_context().remove_class("badge-recording")
-            self.badge_status.get_style_context().add_class("badge-running" if self.game_proc else "badge-idle")
+            self._reset_record_ui()
 
             if self.rec_proc:
-                self.rec_proc.send_signal(signal.SIGINT)
-                self.rec_proc.wait()
+                try:
+                    self.rec_proc.send_signal(signal.SIGINT)
+                    rc = self.rec_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.rec_proc.kill()
+                    rc = self.rec_proc.wait()
+                except Exception:
+                    rc = -1
                 self.rec_proc = None
+                if rc == 2:
+                    self.log_line("Record failed: no input device (add user to `input` group)")
+                    return
 
-            count = sum(1 for _ in open(path, "r")) if os.path.exists(path) else 0
-            self.lbl_msg.set_text(f"Recorded {count} actions to {prof}")
+            count = 0
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    count = sum(1 for _ in fh)
+            self.log_line(f"Recorded {count} actions to {prof}")
+
+    def _reset_record_ui(self):
+        self.btn_rec.set_label("Record (F8)")
+        self.btn_rec.get_style_context().remove_class("btn-stop")
+        self.btn_play.set_sensitive(True)
+        if self.game_proc and self.game_proc.poll() is None:
+            self.badge_status.set_text("RUNNING")
+            self.badge_status.get_style_context().remove_class("badge-recording")
+            self.badge_status.get_style_context().add_class("badge-running")
+        else:
+            self.badge_status.set_text("IDLE")
+            self.badge_status.get_style_context().remove_class("badge-recording")
+            self.badge_status.get_style_context().add_class("badge-idle")
 
     def toggle_play(self, widget=None):
         prof = self.config.get("active_macro", "default.rec")
@@ -758,10 +927,11 @@ while True:
 
         if not self.is_playing:
             if not os.path.exists(path) or os.path.getsize(path) == 0:
-                self.lbl_msg.set_text(f"Profile {prof} is empty")
+                self.log_line(f"Profile {prof} is empty")
                 return
 
             self.target_display = self.get_actual_display()
+            self.update_display_label()
             self.is_playing = True
             self.btn_play.set_label("Stop Play (F9)")
             self.btn_play.get_style_context().remove_class("btn-action")
@@ -770,31 +940,52 @@ while True:
 
             speed = self.cmb_speed.get_active_text().replace("x", "")
             loop = self.chk_loop.get_active()
+            max_gap = int(self.spn_gap.get_value())
+            display = self.target_display
 
-            self.play_thread = threading.Thread(target=self._play_worker, args=(path, speed, loop), daemon=True)
+            self.play_thread = threading.Thread(
+                target=self._play_worker,
+                args=(path, speed, loop, max_gap, display),
+                daemon=True,
+            )
             self.play_thread.start()
         else:
             self.is_playing = False
-            self.lbl_msg.set_text("Stopping playback...")
+            self.log_line("Stopping playback...")
 
-    def _play_worker(self, path, speed, loop):
+    def _play_worker(self, path, speed, loop, max_gap, display):
         play_bin = os.path.join(APP_DIR, "tinytask-play")
         if not os.path.exists(play_bin):
             play_bin = os.path.expanduser("~/.local/bin/tinytask-play")
         env = os.environ.copy()
-        env["DISPLAY"] = self.target_display
+        env["DISPLAY"] = display
 
         while self.is_playing:
             self.loop_count += 1
             GLib.idle_add(self.lbl_loops.set_text, f" | Loops: {self.loop_count}")
-            GLib.idle_add(self.lbl_msg.set_text, f"Loop #{self.loop_count} ({speed}x) on {self.target_display}")
 
-            proc = subprocess.Popen([play_bin, path, str(speed)], env=env)
+            cmd = [play_bin, path, speed]
+            if max_gap > 0:
+                cmd.append(str(max_gap))
+            try:
+                proc = subprocess.Popen(cmd, env=env)
+            except Exception as e:
+                log.exception("Playback start failed")
+                self.log_from_thread(f"Playback failed: {e}")
+                break
+
             while proc.poll() is None:
                 if not self.is_playing:
                     proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
                     break
-                time.sleep(0.08)
+                time.sleep(0.05)
+
+            if proc.poll() not in (None, 0, -15, 130, -2):
+                self.log_from_thread(f"Playback exited with code {proc.returncode} on display {display}")
 
             if not loop or not self.is_playing:
                 break
@@ -808,26 +999,28 @@ while True:
         self.btn_play.get_style_context().remove_class("btn-stop")
         self.btn_play.get_style_context().add_class("btn-action")
         self.btn_rec.set_sensitive(True)
-        self.lbl_msg.set_text("Playback idle")
+        self.log_line("Playback idle")
 
     def toggle_autoclicker(self, widget=None):
         if not self.is_clicker_running:
             self.target_display = self.get_actual_display()
+            self.update_display_label()
             self.is_clicker_running = True
             self.btn_clicker.set_label("Stop AutoClicker (F10)")
             self.btn_clicker.get_style_context().remove_class("btn-action")
             self.btn_clicker.get_style_context().add_class("btn-stop")
 
             interval = max(0.001, self.spn_interval.get_value() / 1000.0)
-            btn = ["1", "3", "2"][self.cmb_click_btn.get_active()]
+            btn = ["Left", "Right", "Middle"][self.cmb_click_btn.get_active()]
             is_dbl = (self.cmb_click_type.get_active() == 1)
             is_fix = (self.cmb_click_loc.get_active() == 1)
             fx, fy = int(self.spn_x.get_value()), int(self.spn_y.get_value())
+            display = self.target_display
 
             self.clicker_thread = threading.Thread(
                 target=self._clicker_worker,
-                args=(interval, btn, is_dbl, is_fix, fx, fy),
-                daemon=True
+                args=(interval, btn, is_dbl, is_fix, fx, fy, display),
+                daemon=True,
             )
             self.clicker_thread.start()
         else:
@@ -835,63 +1028,101 @@ while True:
             self.btn_clicker.set_label("Start AutoClicker (F10)")
             self.btn_clicker.get_style_context().remove_class("btn-stop")
             self.btn_clicker.get_style_context().add_class("btn-action")
-            self.lbl_msg.set_text("AutoClicker stopped")
+            self.log_line("AutoClicker stopped")
 
-    def _clicker_worker(self, interval, btn, is_dbl, is_fix, fx, fy):
+    def _clicker_worker(self, interval, btn, is_dbl, is_fix, fx, fy, display):
+        self.log_from_thread(
+            f"AutoClicker active ({interval * 1000:.0f}ms, {btn}, {'double' if is_dbl else 'single'}) on {display}"
+        )
+        x11 = None
+        try:
+            x11 = X11Input(display)
+        except Exception as e:
+            log.warning("X11Input tidak tersedia (%s), fallback ke xdotool", e)
+
         env = os.environ.copy()
-        env["DISPLAY"] = self.target_display
-        GLib.idle_add(self.lbl_msg.set_text, f"AutoClicker active ({interval*1000:.0f}ms)")
+        env["DISPLAY"] = display
+        try:
+            while self.is_clicker_running:
+                started = time.monotonic()
+                try:
+                    if x11 is not None:
+                        if is_dbl:
+                            x11.double_click(btn, fx if is_fix else None, fy if is_fix else None)
+                        else:
+                            x11.click(btn, fx if is_fix else None, fy if is_fix else None)
+                    else:
+                        self._clicker_xdotool(btn, is_dbl, is_fix, fx, fy, env)
+                except Exception:
+                    log.exception("Click gagal di display %s", display)
+                elapsed = time.monotonic() - started
+                remaining = interval - elapsed
+                if remaining > 0:
+                    time.sleep(remaining)
+        finally:
+            if x11 is not None:
+                x11.close()
 
-        while self.is_clicker_running:
-            cmd = ["xdotool"]
-            if is_fix:
-                cmd += ["mousemove", str(fx), str(fy)]
-            cmd += ["click"]
-            if is_dbl:
-                cmd += ["--repeat", "2", "--delay", "50"]
-            cmd += [btn]
-
-            subprocess.run(cmd, env=env)
-            time.sleep(interval)
+    @staticmethod
+    def _clicker_xdotool(btn, is_dbl, is_fix, fx, fy, env):
+        cmd = ["xdotool"]
+        if is_fix:
+            cmd += ["mousemove", str(fx), str(fy)]
+        cmd += ["click"]
+        if is_dbl:
+            cmd += ["--repeat", "2", "--delay", "50"]
+        btn_num = {"Left": "1", "Right": "3", "Middle": "2"}[btn]
+        cmd += [btn_num]
+        subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def toggle_script(self, widget=None):
         if not self.is_script_running:
             buf = self.txt_script.get_buffer()
             code = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
             if not code.strip():
-                self.lbl_msg.set_text("Script editor is empty")
+                self.log_line("Script editor is empty")
                 return
 
             self.target_display = self.get_actual_display()
+            self.update_display_label()
             self.is_script_running = True
             self.btn_script.set_label("Stop Script")
             self.btn_script.get_style_context().remove_class("btn-accent")
             self.btn_script.get_style_context().add_class("btn-stop")
 
-            self.script_thread = threading.Thread(target=self._script_worker, args=(code,), daemon=True)
+            self.script_thread = threading.Thread(
+                target=self._script_worker, args=(code, self.target_display), daemon=True
+            )
             self.script_thread.start()
         else:
             self.is_script_running = False
-            self.btn_script.set_label("Execute Script")
-            self.btn_script.get_style_context().remove_class("btn-stop")
-            self.btn_script.get_style_context().add_class("btn-accent")
-            self.lbl_msg.set_text("Script stopped")
+            self.log_line("Stopping script...")
 
-    def _script_worker(self, code):
-        GLib.idle_add(self.lbl_msg.set_text, "Script running...")
+    def _script_worker(self, code, display):
+        self.log_from_thread(f"Script running on {display}...")
         try:
             if code.strip().startswith("# Python"):
                 env = os.environ.copy()
-                env["DISPLAY"] = self.target_display
-                proc = subprocess.Popen([sys.executable, "-c", code], env=env)
+                env["DISPLAY"] = display
+                proc = subprocess.Popen([sys.executable, "-c", code], env=env, start_new_session=True)
                 while self.is_script_running and proc.poll() is None:
-                    time.sleep(0.1)
+                    time.sleep(0.05)
                 if proc.poll() is None:
-                    proc.terminate()
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except Exception:
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
             else:
-                run_ahk(code, self.target_display, stop_check=lambda: not self.is_script_running)
+                run_ahk(code, display, stop_check=lambda: not self.is_script_running, logger=log)
+        except ParseError as e:
+            self.log_from_thread(f"AHK error: {e}")
         except Exception as e:
-            GLib.idle_add(self.lbl_msg.set_text, f"Script error: {e}")
+            log.exception("Script error")
+            self.log_from_thread(f"Script error: {e}")
         finally:
             self.is_script_running = False
             GLib.idle_add(self._reset_script_ui)
@@ -900,68 +1131,117 @@ while True:
         self.btn_script.set_label("Execute Script")
         self.btn_script.get_style_context().remove_class("btn-stop")
         self.btn_script.get_style_context().add_class("btn-accent")
-        self.lbl_msg.set_text("Script finished")
+        self.log_line("Script stopped")
 
     # ----------------- DAEMON WATCHERS -----------------
 
     def start_background_watcher(self):
         def watcher():
-            while True:
-                time.sleep(1.0)
-                disp = self.get_actual_display()
+            while not self._shutdown_event.is_set():
+                self._shutdown_event.wait(1.0)
+                if self._shutdown_event.is_set():
+                    break
+                disp = resolve_target_display(self.target_display)
                 if disp != self.target_display:
                     self.target_display = disp
-                    GLib.idle_add(self.lbl_disp.set_text, f" | Display: {disp}")
-
+                    GLib.idle_add(self.update_display_label)
                 if self.game_proc and self.game_proc.poll() is None and self.afk_start_time:
                     elapsed = int(time.time() - self.afk_start_time)
-                    h, m, s = elapsed // 3600, (elapsed % 3600) // 60, elapsed % 60
-                    GLib.idle_add(self.lbl_time.set_text, f"AFK Duration: {h:02d}:{m:02d}:{s:02d}")
+                    GLib.idle_add(self.lbl_time.set_text, f"AFK Duration: {format_duration(elapsed)}")
                 elif self.game_proc and self.game_proc.poll() is not None:
                     self.game_proc = None
+                    clear_display_ipc()
                     GLib.idle_add(self.reset_game_ui)
-
         t = threading.Thread(target=watcher, daemon=True)
         t.start()
 
     def start_hotkey_listener(self):
         def hotkey_loop():
-            import evdev
+            try:
+                import evdev
+            except ImportError:
+                self.log_from_thread("evdev tidak terpasang: hotkey global F8/F9/F10 nonaktif")
+                return
             devs = []
             for p in evdev.list_devices():
                 try:
                     d = evdev.InputDevice(p)
                     if evdev.ecodes.EV_KEY in d.capabilities():
                         devs.append(d)
+                    else:
+                        d.close()
                 except Exception:
                     pass
             if not devs:
+                self.log_from_thread("No readable input device: hotkey F8/F9/F10 nonaktif (grup input?)")
                 return
 
             dev_map = {d.fd: d for d in devs}
-            while True:
-                r, _, _ = select.select(dev_map.keys(), [], [], 0.2)
-                for fd in r:
+            try:
+                while not self._shutdown_event.is_set():
+                    import select
                     try:
-                        for ev in dev_map[fd].read():
-                            if ev.type == evdev.ecodes.EV_KEY and ev.value == 1:
-                                if ev.code == evdev.ecodes.KEY_F8:
-                                    GLib.idle_add(self.toggle_record)
-                                elif ev.code == evdev.ecodes.KEY_F9:
-                                    GLib.idle_add(self.toggle_play)
-                                elif ev.code == evdev.ecodes.KEY_F10:
-                                    GLib.idle_add(self.toggle_autoclicker)
+                        r, _, _ = select.select(list(dev_map.keys()), [], [], 0.2)
+                    except (OSError, ValueError):
+                        break
+                    for fd in r:
+                        try:
+                            for ev in dev_map[fd].read():
+                                if ev.type == evdev.ecodes.EV_KEY and ev.value == 1:
+                                    if ev.code == evdev.ecodes.KEY_F8:
+                                        GLib.idle_add(self.toggle_record)
+                                    elif ev.code == evdev.ecodes.KEY_F9:
+                                        GLib.idle_add(self.toggle_play)
+                                    elif ev.code == evdev.ecodes.KEY_F10:
+                                        GLib.idle_add(self.toggle_autoclicker)
+                        except OSError:
+                            dev_map.pop(fd, None)
+                        except Exception:
+                            pass
+            finally:
+                for d in devs:
+                    try:
+                        d.close()
                     except Exception:
                         pass
-
         t = threading.Thread(target=hotkey_loop, daemon=True)
         t.start()
 
+    def on_destroy(self, widget):
+        self.save_config_now()
+        self._shutdown_event.set()
+        self.is_recording = False
+        self.is_playing = False
+        self.is_clicker_running = False
+        self.is_script_running = False
+        if self.rec_proc and self.rec_proc.poll() is None:
+            try:
+                self.rec_proc.send_signal(signal.SIGINT)
+                self.rec_proc.wait(timeout=2)
+            except Exception:
+                self.rec_proc.kill()
+        if self.game_proc and self.game_proc.poll() is None:
+            self.stop_game_instance()
+        clear_display_ipc()
+        if Gtk.main_level() > 0:
+            Gtk.main_quit()
+
+
 def main():
+    setup_logging()
+    lock = acquire_single_instance()
+    if lock is None:
+        log.error("afk-hub sudah berjalan (lock: %s)", CONFIG_DIR)
+        print("afk-hub sudah berjalan.", file=sys.stderr)
+        return 1
     app = AFKStudioApp()
-    app.connect("destroy", Gtk.main_quit)
     app.show_all()
-    Gtk.main()
+    try:
+        Gtk.main()
+    except KeyboardInterrupt:
+        app.on_destroy(app)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
