@@ -31,6 +31,7 @@ from afk_hub_core import (
 )
 from afk_hub_x11 import X11Input
 from ahk_engine import ParseError, run_ahk
+import afk_hub_optimizer as optimizer
 
 log = logging.getLogger("afk-hub")
 
@@ -222,6 +223,7 @@ class AFKStudioApp(Gtk.Window):
         self.is_script_running = False
 
         self._shutdown_event = threading.Event()
+        self._saved_power_profile = None
         self.target_display = resolve_target_display()
         self.afk_start_time = None
         self.loop_count = 0
@@ -290,6 +292,14 @@ class AFKStudioApp(Gtk.Window):
             "x": int(self.spn_x.get_value()),
             "y": int(self.spn_y.get_value()),
         }
+        self.config["optimize_min_mode"] = self.chk_opt_gs.get_active()
+        self.config["afk_optimizer"] = {
+            "enabled": self.chk_opt.get_active(),
+            "sober_config": self.chk_opt_sober_cfg.get_active(),
+            "sober_settings": self.chk_opt_sober_set.get_active(),
+            "power_profile": self.chk_opt_power.get_active(),
+            "restore_on_exit": self.chk_opt_restore.get_active(),
+        }
         self.schedule_save()
 
     def apply_config_to_ui(self):
@@ -311,6 +321,13 @@ class AFKStudioApp(Gtk.Window):
             self.spn_y.set_value(clicker["y"])
             self.coord_box.set_visible(CLICK_LOCATIONS.index(clicker["location"]) == 1)
             self.ent_custom.set_visible(c.get("selected_game", 0) == len(c["games"]))
+            opt = c["afk_optimizer"]
+            self.chk_opt.set_active(opt["enabled"])
+            self.chk_opt_sober_cfg.set_active(opt["sober_config"])
+            self.chk_opt_sober_set.set_active(opt["sober_settings"])
+            self.chk_opt_power.set_active(opt["power_profile"])
+            self.chk_opt_restore.set_active(opt["restore_on_exit"])
+            self.chk_opt_gs.set_active(c.get("optimize_min_mode", True))
         finally:
             self._loading_ui = False
         self.update_display_label()
@@ -416,6 +433,47 @@ class AFKStudioApp(Gtk.Window):
         launcher_card.pack_start(self.btn_launch, False, False, 4)
 
         body.pack_start(launcher_card, False, False, 0)
+
+        # AFK Optimizer Card
+        opt_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        opt_card.get_style_context().add_class("panel-card")
+
+        opt_title = Gtk.Label(label="AFK OPTIMIZER")
+        opt_title.get_style_context().add_class("panel-title")
+        opt_title.set_halign(Gtk.Align.START)
+        opt_card.pack_start(opt_title, False, False, 0)
+
+        opt_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.chk_opt = Gtk.CheckButton(label="Enable optimizer")
+        self.chk_opt.connect("toggled", self.sync_config_from_ui)
+        opt_row1.pack_start(self.chk_opt, False, False, 0)
+        self.chk_opt_gs = Gtk.CheckButton(label="gamescope min mode")
+        self.chk_opt_gs.set_tooltip_text(
+            "Pakai --framerate-limit dan tanpa --force-composition (lebih hemat CPU)"
+        )
+        self.chk_opt_gs.connect("toggled", self.sync_config_from_ui)
+        opt_row1.pack_start(self.chk_opt_gs, False, False, 0)
+        opt_card.pack_start(opt_row1, False, False, 0)
+
+        opt_row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.chk_opt_sober_cfg = Gtk.CheckButton(label="Sober: graphics=performance")
+        self.chk_opt_sober_cfg.connect("toggled", self.sync_config_from_ui)
+        opt_row2.pack_start(self.chk_opt_sober_cfg, False, False, 0)
+        self.chk_opt_sober_set = Gtk.CheckButton(label="Sober: quality 1 / cap 10 FPS")
+        self.chk_opt_sober_set.connect("toggled", self.sync_config_from_ui)
+        opt_row2.pack_start(self.chk_opt_sober_set, False, False, 0)
+        opt_card.pack_start(opt_row2, False, False, 0)
+
+        opt_row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.chk_opt_power = Gtk.CheckButton(label="System: power profile -> power-saver")
+        self.chk_opt_power.connect("toggled", self.sync_config_from_ui)
+        opt_row3.pack_start(self.chk_opt_power, False, False, 0)
+        self.chk_opt_restore = Gtk.CheckButton(label="Restore on stop")
+        self.chk_opt_restore.connect("toggled", self.sync_config_from_ui)
+        opt_row3.pack_start(self.chk_opt_restore, False, False, 0)
+        opt_card.pack_start(opt_row3, False, False, 0)
+
+        body.pack_start(opt_card, False, False, 0)
 
         # Automation Stack / Mode Switcher
         auto_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -794,20 +852,16 @@ while True:
             w, h = map(int, res.split("x"))
             fps = self.cmb_fps.get_active_text().replace(" FPS", "")
 
-            extra = ["--force-composition"]
-            if self.chk_grab.get_active():
-                extra.append("--force-grab-cursor")
+            self.apply_afk_optimizer()
 
             env = os.environ.copy()
             env["__GL_GSYNC_ALLOWED"] = "0"
             env["__GL_VRR_ALLOWED"] = "0"
 
-            ipc = DISPLAY_IPC_FILE
-            # DISPLAY inside `bash -c` is set by gamescope for the nested Xwayland.
-            wrapped = f'echo "$DISPLAY" > {ipc!r}; exec {cmd}'
-            full_cmd = ["gamescope", "-W", str(w), "-H", str(h), "-r", str(fps)] + extra + [
-                "--", "bash", "-c", wrapped
-            ]
+            full_cmd = optimizer.build_gamescope_cmd(
+                cmd, res, fps, self.chk_grab.get_active(), DISPLAY_IPC_FILE,
+                optimize=self.chk_opt_gs.get_active(),
+            )
 
             try:
                 self.game_proc = subprocess.Popen(full_cmd, env=env, start_new_session=True)
@@ -846,8 +900,69 @@ while True:
                 except Exception:
                     proc.kill()
         clear_display_ipc()
+        if self.config["afk_optimizer"].get("restore_on_exit", True):
+            self.restore_afk_optimizer()
         self.reset_game_ui()
         self.update_display_label()
+
+    # ----------------- AFK OPTIMIZER -----------------
+
+    def apply_afk_optimizer(self):
+        opt = self.config["afk_optimizer"]
+        if not opt.get("enabled"):
+            return
+        if opt.get("sober_config"):
+            try:
+                changes = optimizer.apply_sober_config()
+                if changes:
+                    self.log_line("Sober config: " + "; ".join(changes))
+                else:
+                    self.log_line("Sober config sudah optimal")
+            except Exception as e:
+                log.exception("Optimizer sober config gagal")
+                self.log_line(f"Optimizer: Sober config gagal: {e}")
+        if opt.get("sober_settings"):
+            try:
+                changes = optimizer.apply_sober_settings()
+                if changes:
+                    self.log_line("Roblox settings: " + "; ".join(changes))
+                else:
+                    self.log_line("Roblox settings sudah optimal")
+            except Exception as e:
+                log.exception("Optimizer sober settings gagal")
+                self.log_line(f"Optimizer: Roblox settings gagal: {e}")
+        if opt.get("power_profile"):
+            prev = optimizer.get_power_profile()
+            if prev == "power-saver":
+                self.log_line("Power profile sudah power-saver")
+            else:
+                self._saved_power_profile = prev
+                msg = optimizer.set_power_profile("power-saver")
+                self.log_line(f"Power profile: {prev} -> {msg}")
+
+    def restore_afk_optimizer(self):
+        opt = self.config["afk_optimizer"]
+        if not opt.get("enabled"):
+            return
+        if opt.get("sober_config"):
+            try:
+                for msg in optimizer.restore_sober_config():
+                    self.log_line(msg)
+            except Exception as e:
+                log.exception("Restore sober config gagal")
+                self.log_line(f"Restore Sober config gagal: {e}")
+        if opt.get("sober_settings"):
+            try:
+                for msg in optimizer.restore_sober_settings():
+                    self.log_line(msg)
+            except Exception as e:
+                log.exception("Restore sober settings gagal")
+                self.log_line(f"Restore Roblox settings gagal: {e}")
+        if opt.get("power_profile"):
+            prev = optimizer.get_power_profile()
+            if prev == "power-saver":
+                target = getattr(self, "_saved_power_profile", None) or "balanced"
+                self.log_line(optimizer.set_power_profile(target))
 
     def reset_game_ui(self):
         self.btn_launch.set_label("Launch Sandbox Instance")

@@ -31,6 +31,14 @@ DEFAULT_CONFIG = {
     "speed": "1x",
     "continuous_loop": True,
     "max_idle_gap_ms": 0,
+    "optimize_min_mode": True,
+    "afk_optimizer": {
+        "enabled": True,
+        "sober_config": True,
+        "sober_settings": True,
+        "power_profile": True,
+        "restore_on_exit": True,
+    },
     "clicker": {
         "interval_ms": 100,
         "button": "Left",
@@ -92,6 +100,17 @@ def sanitize_config(raw):
         cfg["speed"] = "1x"
     cfg["continuous_loop"] = bool(cfg.get("continuous_loop", True))
     cfg["grab"] = bool(cfg.get("grab", True))
+    cfg["optimize_min_mode"] = bool(cfg.get("optimize_min_mode", True))
+    opt = cfg.get("afk_optimizer")
+    if not isinstance(opt, dict):
+        opt = copy.deepcopy(DEFAULT_CONFIG["afk_optimizer"])
+    cfg["afk_optimizer"] = {
+        "enabled": bool(opt.get("enabled", True)),
+        "sober_config": bool(opt.get("sober_config", True)),
+        "sober_settings": bool(opt.get("sober_settings", True)),
+        "power_profile": bool(opt.get("power_profile", True)),
+        "restore_on_exit": bool(opt.get("restore_on_exit", True)),
+    }
     try:
         cfg["max_idle_gap_ms"] = max(0, int(cfg.get("max_idle_gap_ms", 0)))
     except (TypeError, ValueError):

@@ -38,11 +38,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 echo "Compiling playback engine (tinytask-play)..."
 gcc -O2 -Wall "$SCRIPT_DIR/src/tinytask-play.c" -lX11 -lXtst -o "$BIN_DIR/tinytask-play"
 
-echo "Installing recorder, AHK engine, X11 helper, core & GUI..."
+echo "Installing recorder, AHK engine, X11 helper, core, optimizer & GUI..."
 install -m 755 "$SCRIPT_DIR/src/tinytask-rec.py" "$BIN_DIR/tinytask-rec"
 install -m 644 "$SCRIPT_DIR/src/ahk_engine.py" "$BIN_DIR/ahk_engine.py"
 install -m 644 "$SCRIPT_DIR/src/afk_hub_core.py" "$BIN_DIR/afk_hub_core.py"
 install -m 644 "$SCRIPT_DIR/src/afk_hub_x11.py" "$BIN_DIR/afk_hub_x11.py"
+install -m 644 "$SCRIPT_DIR/src/afk_hub_optimizer.py" "$BIN_DIR/afk_hub_optimizer.py"
 install -m 755 "$SCRIPT_DIR/src/afk-hub.py" "$BIN_DIR/afk-hub"
 
 echo "Configuring desktop integration..."

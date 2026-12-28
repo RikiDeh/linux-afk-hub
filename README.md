@@ -36,8 +36,17 @@ An integrated automation environment and hardware-optimized sandbox for running 
    - `F10`: Toggle AutoClicker
    - `Super + G`: handled by gamescope (toggle keyboard/mouse grab of the sandbox)
 
-6. **Persistence & Diagnostics**
-   - All UI settings (game, resolution, FPS, grab mode, macro profile, speed, loop, clicker settings, idle-gap clamp) are persisted to `~/.config/afk-hub/config.json`.
+6. **AFK Optimizer**
+   - Toggleable low-power preset applied automatically when a sandbox instance starts, and restored on stop:
+     - **gamescope min mode**: adds `--framerate-limit <fps>` and drops `--force-composition` (less compositing CPU), while keeping the output size/refresh pin.
+     - **Sober config** (`~/.var/app/org.vinegarhq.Sober/config/sober/config.json`): `graphics_optimization_mode = "performance"`, disables Discord RPC / gamemode / HiDPI, removes obsolete `DFIntTaskSchedulerTargetFps`/`FFlagExample` fflags, and sets Sober's documented whitelisted low-quality fflags (`DFIntDebugFRMQualityLevelOverride=0`, `DFFlagTextureQualityOverrideEnabled=true`, `DFIntTextureQualityOverride=0`).
+     - **Roblox settings** (`GlobalBasicSettings_13.xml`): `GraphicsQualityLevel=1`, `SavedQualityLevel=1`, `FramerateCap=10`, `MaxQualityEnabled=false`.
+     - **System power profile**: `powerprofilesctl set power-saver` (works without root via polkit); restored to the previous profile on stop.
+   - Every modified file is backed up under `~/.config/afk-hub/backups/` before changes and restored from the session backup when the instance stops (`Restore on stop` toggle).
+   - Each sub-optimization can be toggled individually in the AFK OPTIMIZER panel.
+
+7. **Persistence & Diagnostics**
+   - All UI settings (game, resolution, FPS, grab mode, macro profile, speed, loop, clicker settings, idle-gap clamp, optimizer toggles) are persisted to `~/.config/afk-hub/config.json`.
    - Single-instance lock (`/tmp/afk-hub-$UID.lock`).
    - Activity log in the GUI plus rotating log at `~/.config/afk-hub/afk-hub.log`.
 
@@ -97,6 +106,7 @@ linux-afk-hub/
 └── src/
     ├── afk-hub.py           # Main GTK3 interface and orchestration runtime
     ├── afk_hub_core.py      # Config schema/merge, logging, display IPC helpers
+    ├── afk_hub_optimizer.py # AFK Optimizer: Sober config/settings, power profile, gamescope args
     ├── afk_hub_x11.py       # In-process XTest input (libX11/libXtst via ctypes)
     ├── ahk_engine.py        # AutoHotkey parser and execution engine
     ├── tinytask-rec.py      # Linux evdev input recorder
@@ -108,6 +118,7 @@ linux-afk-hub/
 - Config: `~/.config/afk-hub/config.json`
 - Macros: `~/.config/afk-hub/macros/*.rec`
 - Logs: `~/.config/afk-hub/afk-hub.log`
+- Optimizer backups: `~/.config/afk-hub/backups/*.bak`
 - Active sandbox display: `/tmp/afk_gamescope_display_<uid>.txt` (removed when the instance stops)
 
 > **Wayland note:** `xdotool`/XTest input requires XWayland (`DISPLAY` available). Gamescope's nested Xwayland provides this automatically for the sandbox; native Wayland sessions without XWayland are not supported.
