@@ -98,7 +98,15 @@ def _load_sober_config():
     return json.loads(text[idx:])
 
 
-def _load_sober_config_header():
+def _save_sober_config(cfg, header=""):
+    with open(SOBER_CONFIG_FILE, "w", encoding="utf-8") as f:
+        if header:
+            f.write(header)
+        json.dump(cfg, f, indent=4)
+        f.write("\n")
+
+
+def load_sober_header():
     """Return the leading // comment header Sober writes, so it is preserved on save."""
     try:
         with open(SOBER_CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -113,13 +121,6 @@ def _load_sober_config_header():
         return ""
 
 
-def _save_sober_config(cfg, header=""):
-    with open(SOBER_CONFIG_FILE, "w", encoding="utf-8") as f:
-        if header:
-            f.write(header)
-        json.dump(cfg, f, indent=4)
-        f.write("\n")
-
 
 def apply_sober_config():
     """Set Sober config to low-power mode. Returns list of change descriptions."""
@@ -127,7 +128,7 @@ def apply_sober_config():
     if not os.path.exists(SOBER_CONFIG_FILE):
         return ["Sober config tidak ditemukan"]
     backup_file(SOBER_CONFIG_FILE)
-    header = _load_sober_config_header()
+    header = load_sober_header()
     cfg = _load_sober_config()
     if cfg.get("graphics_optimization_mode") != "performance":
         changes.append(f"graphics_optimization_mode: {cfg.get('graphics_optimization_mode')} -> performance")
